@@ -1,7 +1,3 @@
-cat << 'EOF' > requirements.txt
 streamlit
 pandas
-matplotlib
-seaborn
 plotly
-EOF
