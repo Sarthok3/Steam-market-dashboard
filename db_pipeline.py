@@ -1,84 +1,111 @@
+"""Data pipeline: CSV -> clean -> SQLite warehouse.
+
+Run it once with:  python db_pipeline.py
+(server.py also runs it automatically if the database is missing.)
+"""
 import os
 import sqlite3
+
 import pandas as pd
 
-# Define paths
-CSV_PATH = 'data/steam_games.csv'
-DB_PATH = 'data/steam_warehouse.db'
+CSV_PATH = os.path.join("data", "steam_games.csv")
+DB_PATH = os.path.join("data", "steam_warehouse.db")
+
+PRICE_BINS = [-1, 0, 4.99, 9.99, 19.99, 29.99, float("inf")]
+# Keep these labels in the same order as the intervals in PRICE_BINS.
+PRICE_LABELS = [
+    "Free",
+    "$0.01-$4.99",
+    "$5.00-$9.99",
+    "$10.00-$19.99",
+    "$20.00-$29.99",
+    "$30.00+",
+]
 
 
-def clean_price(val):
-  """Cleans price strings into floating-point numbers."""
-  if pd.isna(val):
-    return 0.0
-  val_str = str(val).lower().strip()
-  if 'free' in val_str or val_str == '0':
-    return 0.0
-  val_str = val_str.replace('$', '').replace(',', '')
-  try:
-    return float(val_str)
-  except ValueError:
-    return 0.0
+def clean_price(value):
+    """Turn a price like '$9.99', 'Free' or 9.99 into a float."""
+    if pd.isna(value):
+        return 0.0
+    text = str(value).lower().strip()
+    if "free" in text:
+        return 0.0
+    try:
+        return float(text.replace("$", "").replace(",", ""))
+    except ValueError:
+        return 0.0
 
 
-def run_pipeline():
-  if not os.path.exists(CSV_PATH):
-    print(f"Error: {CSV_PATH} not found!")
-    return
+class SteamPipeline:
+    """Extract -> Transform -> Load, one method per step."""
 
-  print('--- [DATA ENGINEERING PIPELINE STARTING] ---')
+    def __init__(self, csv_path=CSV_PATH, db_path=DB_PATH):
+        self.csv_path = csv_path
+        self.db_path = db_path
+        self.df = None
 
-  # 1. Extract
-  print('1. Extracting raw CSV data...')
-  df = pd.read_csv(CSV_PATH)
-  df.columns = df.columns.str.strip().str.lower()
+    def extract(self):
+        print("1. Reading CSV...")
+        try:
+            self.df = pd.read_csv(self.csv_path)
+        except FileNotFoundError:
+            raise SystemExit(f"Error: {self.csv_path} not found. Put the CSV in the data/ folder.")
+        # Standardize headers so later steps can use predictable column names.
+        self.df.columns = self.df.columns.str.strip().str.lower()
 
-  # 2. Transform
-  print('2. Transforming price fields and categorizing price tiers...')
-  df['price_numeric'] = df['price'].apply(clean_price)
+    def transform(self):
+        print("2. Cleaning data...")
+        # Each Steam app should contribute only one record to the game fact table.
+        df = self.df.drop_duplicates(subset="appid").copy()
+        df["price_numeric"] = df["price"].apply(clean_price)
+        df["price_tier"] = pd.cut(df["price_numeric"], bins=PRICE_BINS, labels=PRICE_LABELS).astype(str)
+        df["genres"] = df["genres"].fillna("Uncategorized")
+        df["developer"] = df["developer"].fillna("Unknown")
+        df["publisher"] = df["publisher"].fillna("Unknown")
+        df["recommendations"] = df["recommendations"].fillna(0).astype(int)
+        # The dashboard uses the first listed genre as a single primary genre.
+        df["primary_genre"] = df["genres"].str.split(";").str[0]
+        self.df = df
 
-  bins = [-1, 0, 4.99, 9.99, 19.99, 29.99, 1000]
-  labels = [
-      'Free',
-      '$0.01-$4.99',
-      '$5.00-$9.99',
-      '$10.00-$19.99',
-      '$20.00-$29.99',
-      '$30.00+',
-  ]
-  df['price_tier'] = pd.cut(df['price_numeric'], bins=bins, labels=labels)
+    def load(self):
+        print("3. Loading into SQLite...")
+        # Split multi-genre entries into separate rows so each genre can be counted.
+        genres = self.df[["appid", "genres"]].copy()
+        genres["genre"] = genres["genres"].str.split(";")
+        genres = genres.explode("genre")[["appid", "genre"]]
 
-  # Fill missing values
-  df['genres'] = df['genres'].fillna('Uncategorized')
-  df['recommendations'] = df['recommendations'].fillna(0)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Replace the tables with the latest transformed data on every run.
+            self.df.to_sql("fact_steam_games", conn, if_exists="replace", index=False)
+            genres.to_sql("dim_genres", conn, if_exists="replace", index=False)
+            # Indexes speed up the lookups used by search and genre queries.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_games_name ON fact_steam_games(name)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_games_appid ON fact_steam_games(appid)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_genres_genre ON dim_genres(genre)")
+            conn.execute("DROP VIEW IF EXISTS view_genre_performance")
+            # Keep common genre-level metrics available as a reusable database view.
+            conn.execute(
+                """
+                CREATE VIEW view_genre_performance AS
+                SELECT g.genre,
+                       COUNT(*) AS total_games,
+                       AVG(f.recommendations) AS avg_recommendations,
+                       AVG(f.price_numeric) AS avg_price
+                FROM dim_genres g JOIN fact_steam_games f ON f.appid = g.appid
+                GROUP BY g.genre
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
-  # 3. Load into SQLite Database
-  print('3. Loading cleaned data into SQLite relational database...')
-  conn = sqlite3.connect(DB_PATH)
-
-  # Write main analytical table
-  df.to_sql('fact_steam_games', conn, if_exists='replace', index=False)
-
-  # Create an indexed analytical view for fast SQL querying
-  cursor = conn.cursor()
-  cursor.execute("""
-        CREATE VIEW IF NOT EXISTS view_genre_performance AS
-        SELECT 
-            genres,
-            COUNT(appid) as total_games,
-            AVG(recommendations) as avg_recommendations,
-            AVG(price_numeric) as avg_price
-        FROM fact_steam_games
-        GROUP BY genres;
-    """)
-
-  conn.commit()
-  conn.close()
-
-  print(
-      f"--- [PIPELINE COMPLETE: Data loaded into '{DB_PATH}'] ---\n"
-  )
+    def run(self):
+        self.extract()
+        self.transform()
+        self.load()
+        print(f"Done: {len(self.df):,} games saved to {self.db_path}")
 
 
-if __name__ == '__main__':
-  run_pipeline()
+if __name__ == "__main__":
+    SteamPipeline().run()
